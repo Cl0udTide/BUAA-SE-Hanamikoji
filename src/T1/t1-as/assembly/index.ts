@@ -1,5 +1,40 @@
-// The entry file of your WebAssembly module.
+const SCORE: i8[] = [2, 2, 2, 3, 3, 4, 5];
+const TIER: i8[] = [1, 1, 1, 2, 2, 3, 4];
 
-export function add(a: i32, b: i32): i32 {
-  return a + b;
+export function hanamikoji_judge(board: Int8Array, round: i8): i8 {
+  let myCount: i8 = 0;
+  let oppCount: i8 = 0;
+  let myScore: i8 = 0;
+  let oppScore: i8 = 0;
+  let myHighestTier: i8 = 0;
+  let oppHighestTier: i8 = 0;
+
+  for (let i = 0; i < 7; i++) {
+    const tmp = board[i];
+    if (tmp == 1) {
+      myCount += 1;
+      myScore += SCORE[i];
+      if (TIER[i] > myHighestTier) myHighestTier = TIER[i];
+    } else if (tmp == -1) {
+      oppCount += 1;
+      oppScore += SCORE[i];
+      if (TIER[i] > oppHighestTier) oppHighestTier = TIER[i];
+    }
+  }
+
+  if (myScore >= 11) return 1;
+  if (oppScore >= 11) return -1;
+
+  if (myCount >= 4) return 1;
+  if (oppCount >= 4) return -1;
+
+  if (round != 3) return 0;
+
+  if (myScore > oppScore) return 1;
+  if (oppScore > myScore) return -1;
+
+  if (myHighestTier > oppHighestTier) return 1;
+  if (oppHighestTier > myHighestTier) return -1;
+
+  return 2;
 }
