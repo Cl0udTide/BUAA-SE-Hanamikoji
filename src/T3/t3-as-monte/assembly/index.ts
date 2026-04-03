@@ -1186,7 +1186,8 @@ export function hanamikoji_action(history_str: string, cards_str: string, board:
       if (v == 0) {
         u = 1e9 as f32;
       } else {
-        u = q + c * Math.sqrt(logTerm / f32(v));
+        // 保持 f32 运算，避免 Math.sqrt 走 f64 导致隐式 f64->f32
+        u = q + c * Mathf.sqrt(logTerm / f32(v));
       }
       if (u > bestU) {
         bestU = u;
