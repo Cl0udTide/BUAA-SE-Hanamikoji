@@ -4,6 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "submit-test": "node test.js"
+    "submit-test": "node test.js",
+    "self-play-monte": "node self-play-monte.mjs"
   }
 }
