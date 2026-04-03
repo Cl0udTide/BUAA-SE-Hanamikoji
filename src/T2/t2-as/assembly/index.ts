@@ -3,7 +3,6 @@ export function calc_current_state(history: string, board: Int8Array): Int8Array
   let opp_cards = new Int8Array(7);
   let new_board = new Int8Array(7);
 
-  // 初始化 current board
   for (let i = 0; i < 7; i++) {
     new_board[i] = board[i];
   }
@@ -19,7 +18,7 @@ export function calc_current_state(history: string, board: Int8Array): Int8Array
     valid_idx++;
 
     let action_type = p.charAt(0);
-    // '2' 为取舍，丢弃这两张牌，双方都不获得
+    // '2' 丢弃这两张牌，不进行任何操作
     if (action_type == '2') {
       continue;
     }
@@ -66,8 +65,6 @@ export function calc_current_state(history: string, board: Int8Array): Int8Array
     }
   }
 
-  // 计算输出的二维数组打平: 长度为21的 Int8Array 
-  // 依次为：my_cards(7), opp_cards(7), new_board(7)
   let flat = new Int8Array(21);
   for (let i = 0; i < 7; i++) {
     flat[i] = my_cards[i];
