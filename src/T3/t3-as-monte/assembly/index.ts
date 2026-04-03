@@ -1,11 +1,21 @@
 /**
- * Hanamikoji — ISMCTS（节点池 SoA + 位编码 + XorShift）
- * MCTS 热路径无 new/string；解析与 format 仅在入口各执行一次。
+ * Hanamikoji T3 - 规则严格对齐版（只模拟当前小轮到结束）
+ *
+ * 设计目标（优先级从高到低）：
+ * 1) 输出动作必合法（严格遵守：每回合摸牌/行动/赠予/竞争的时序与数量、usedAction 限制、pending 决策格式）。
+ * 2) MCTS 仅模拟“当前这一小轮剩余部分”，在小轮结束后按 board 更新并 judge。
+ * 3) ISMCTS 思路：每次迭代对未知部分（对手手牌 + deck + 对手若干 X）做 determinization，再 rollout。
+ * 4) 时间守卫：1850ms 截止（预留 150ms 输出/胶水开销）。
+ *
+ * 说明：
+ * - 解析 history/cards_str 与字符串格式化发生在入口；MCTS 热循环不创建 new 对象。
+ * - 由于 T3 接口未提供“当前是第几小轮(1/2/3)”，这里用启发式 infer_round（只影响强弱，不影响动作合法性）。
  */
 
 import { Date } from "date";
 
-const FULL_PACK: u32 = 0x22233345;
+// 7 种牌 A..G；每 4 bits 存一个牌的数量（0..15）
+const FULL_PACK: u32 = 0x22233345; // A2 B2 C2 D3 E3 F4 G5
 
 @inline function getc(p: u32, i: i32): i32 {
   return i32((p >> (i << 2)) & 15);
@@ -26,51 +36,32 @@ function total_cards(p: u32): i32 {
   return s;
 }
 
-const SCORE: i8[] = [2, 2, 2, 3, 3, 4, 5];
-const TIER: i8[] = [1, 1, 1, 2, 2, 3, 4];
+function pack2(a: i32, b: i32): u32 {
+  let p: u32 = 0;
+  p = addc(p, a, 1);
+  p = addc(p, b, 1);
+  return p;
+}
 
-function judge_board_p1(boardP1: Int8Array, round: i32): i32 {
-  let p1Score = 0, p2Score = 0, p1Count = 0, p2Count = 0;
-  let p1Ht = 0, p2Ht = 0;
+function pack3(a: i32, b: i32, c: i32): u32 {
+  let p: u32 = 0;
+  p = addc(p, a, 1);
+  p = addc(p, b, 1);
+  p = addc(p, c, 1);
+  return p;
+}
+
+function subtract_pack(dst: u32, src: u32): u32 {
+  let p = dst;
   for (let i = 0; i < 7; i++) {
-    const v = boardP1[i];
-    if (v == 1) {
-      p1Score += SCORE[i];
-      p1Count++;
-      if (TIER[i] > p1Ht) p1Ht = TIER[i];
-    } else if (v == -1) {
-      p2Score += SCORE[i];
-      p2Count++;
-      if (TIER[i] > p2Ht) p2Ht = TIER[i];
-    }
+    const d = getc(src, i);
+    if (d != 0) p = addc(p, i, -d);
   }
-  if (p1Score >= 11) return 1;
-  if (p2Score >= 11) return -1;
-  if (p1Count >= 4 && p2Score < 11) return 1;
-  if (p2Count >= 4 && p1Score < 11) return -1;
-  if (round < 3) return 0;
-  if (p1Score != p2Score) return p1Score > p2Score ? 1 : -1;
-  if (p1Ht != p2Ht) return p1Ht > p2Ht ? 1 : -1;
-  return 2;
+  return p;
 }
 
-let rng_state: u32 = 2463534242;
-
-@inline function xorshift32(): u32 {
-  let x = rng_state;
-  x ^= x << 13;
-  x ^= x >> 17;
-  x ^= x << 5;
-  rng_state = x;
-  return x;
-}
-
-@inline function rand_below(n: i32): i32 {
-  if (n <= 1) return 0;
-  return i32(xorshift32() % u32(n));
-}
-
-function draw_nth_from_pack(p: u32, idx: i32): i32 {
+function draw_nth_letter(p: u32, idx: i32): i32 {
+  // 从 pack p 中按“展开序列下标 idx”选出对应牌的索引 i
   let cur = 0;
   for (let i = 0; i < 7; i++) {
     const c = getc(p, i);
@@ -80,62 +71,94 @@ function draw_nth_from_pack(p: u32, idx: i32): i32 {
   return 0;
 }
 
-function remove_one_of(p: u32, card: i32): u32 {
-  return addc(p, card, -1);
-}
-
-function add_multiset(dst: u32, src: u32): u32 {
-  let x = dst;
-  for (let i = 0; i < 7; i++) x = addc(x, i, getc(src, i));
+// XorShift32 RNG
+let rng_state: u32 = 2463534242;
+@inline function xorshift32(): u32 {
+  let x = rng_state;
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  rng_state = x;
   return x;
 }
-
-const MAX_NODES: i32 = 500000;
-const MAX_LEGAL: i32 = 400;
-const MAX_PATH: i32 = 200;
-
-const na_action = new StaticArray<i32>(MAX_NODES);
-const na_visits = new StaticArray<i32>(MAX_NODES);
-const na_wins = new StaticArray<f32>(MAX_NODES);
-const na_parent = new StaticArray<i32>(MAX_NODES);
-const na_first_child = new StaticArray<i32>(MAX_NODES);
-const na_next_sibling = new StaticArray<i32>(MAX_NODES);
-const na_player = new StaticArray<i8>(MAX_NODES);
-
-let node_cursor: i32 = 0;
-
-function reset_memory_pool(): void {
-  node_cursor = 0;
+@inline function rand_below(n: i32): i32 {
+  if (n <= 0) return 0;
+  return i32(xorshift32() % u32(n));
 }
 
-function allocate_node(action: i32, parent: i32, pl: i8): i32 {
-  const idx = node_cursor;
-  if (idx >= MAX_NODES) return -1;
-  node_cursor++;
-  na_action[idx] = action;
-  na_visits[idx] = 0;
-  na_wins[idx] = 0;
-  na_parent[idx] = parent;
-  na_first_child[idx] = -1;
-  na_next_sibling[idx] = -1;
-  na_player[idx] = pl;
-  if (parent >= 0) {
-    const fc = na_first_child[parent];
-    na_next_sibling[idx] = fc;
-    na_first_child[parent] = idx;
+// --------- judge（board 视角：1=我方、-1=对方）-----------------------------
+const SCORE: i8[] = [2, 2, 2, 3, 3, 4, 5];
+const TIER_ORDER: i8[] = [6, 5, 3, 3, 4, 4, 0, 1, 2]; // placeholder, 不直接用该数组
+// 用 tier 逻辑：G(5) > F(4) > D/E(3) > C(2) > B(2) > A(2)；注意 D/E 同档、A/B/C 同档
+
+function tier_score(i: i32): i32 {
+  // 归一成比较用档位序：G:3, F:2, D/E:1, A/B/C:0
+  if (i == 6) return 3;
+  if (i == 5) return 2;
+  if (i == 3 || i == 4) return 1;
+  return 0;
+}
+
+function judge_by_board_myPerspective(boardMy: Int8Array, round: i32): i32 {
+  let myScore: i32 = 0;
+  let oppScore: i32 = 0;
+  let myCount: i32 = 0;
+  let oppCount: i32 = 0;
+
+  let myHiTier: i32 = -1;
+  let oppHiTier: i32 = -1;
+
+  for (let i = 0; i < 7; i++) {
+    const v = boardMy[i];
+    if (v == 1) {
+      myScore += SCORE[i];
+      myCount++;
+      const t = tier_score(i);
+      if (t > myHiTier) myHiTier = t;
+    } else if (v == -1) {
+      oppScore += SCORE[i];
+      oppCount++;
+      const t = tier_score(i);
+      if (t > oppHiTier) oppHiTier = t;
+    }
   }
-  return idx;
+
+  if (myScore >= 11) return 1;
+  if (oppScore >= 11) return -1;
+
+  if (myCount >= 4 && oppScore < 11) return 1;
+  if (oppCount >= 4 && myScore < 11) return -1;
+
+  if (round < 3) return 0;
+
+  if (myScore != oppScore) return myScore > oppScore ? 1 : -1;
+
+  if (myHiTier != oppHiTier) return myHiTier > oppHiTier ? 1 : -1;
+
+  return 2; // draw
 }
 
-function find_child_with_action(parent: i32, action: i32): i32 {
-  let c = na_first_child[parent];
-  while (c >= 0) {
-    if (na_action[c] == action) return c;
-    c = na_next_sibling[c];
-  }
-  return -1;
+function infer_round(boardMy: Int8Array): i32 {
+  // boardMy 是“我方视角”的倾心标记（1/-1/0）。严格推断第几轮不可能（有对局歧义），
+  // 这里使用启发式：如果双方已有较多非中立标记，则更可能进入第 3 轮。
+  let nz = 0;
+  for (let i = 0; i < 7; i++) if (boardMy[i] != 0) nz++;
+  if (nz == 0) return 1;
+  if (nz <= 3) return 2;
+  return 3;
 }
 
+// --------- 动作编码（仅内部用）------------------------------------------
+// kind:
+// 1: action type1 (1x) with idx in bits 8.. ; code = 1 | (idx<<8)
+// 2: action type2 (2ab) with a in bits 8.. b in bits 12.. ; code = 2 | (a<<8)|(b<<12)
+// 3: action type3 (3abc) with a,b,c in bits 8/12/16 ; code=3 | ...
+// 4: action type4 (4abcd) with n0..n3 in bits 8/12/16/20 ; code=4 | ...
+// 5: gift response "-X" with idx in bits 8.. ; code=5 | (idx<<8)
+// 6: compete response "-pair" with side (0=left,1=right) bits 8.. ; code=6 | (side<<8)
+@inline function act_kind(a: i32): i32 {
+  return a & 255;
+}
 @inline function pack_play1(c: i32): i32 {
   return 1 | (c << 8);
 }
@@ -148,902 +171,1048 @@ function find_child_with_action(parent: i32, action: i32): i32 {
 @inline function pack_play4(n0: i32, n1: i32, n2: i32, n3: i32): i32 {
   return 4 | (n0 << 8) | (n1 << 12) | (n2 << 16) | (n3 << 20);
 }
-@inline function pack_ch3(i: i32): i32 {
-  return 5 | (i << 8);
+@inline function pack_resp_gift(letter: i32): i32 {
+  return 5 | (letter << 8);
 }
-@inline function pack_ch4(side: i32): i32 {
+@inline function pack_resp_compete(side: i32): i32 {
   return 6 | (side << 8);
 }
 
-@inline function act_kind(a: i32): i32 {
-  return a & 255;
-}
+// --------- 根动作统计（root-only MCTS）-------------------------------------
+const MAX_ROOT_ACTIONS: i32 = 192;
+const MAX_LEGAL_SIM: i32 = 256; // rollout 内枚举/候选上限
 
-let g_boardP1: Int8Array = new Int8Array(7);
-let g_match_round: i32 = 1;
-let g_start: i32 = 0;
+const root_actions = new StaticArray<i32>(MAX_ROOT_ACTIONS);
+const root_visits = new StaticArray<i32>(MAX_ROOT_ACTIONS);
+const root_wins = new StaticArray<f32>(MAX_ROOT_ACTIONS);
 
-let g_hand0: u32 = 0;
-let g_hand1: u32 = 0;
-let g_pub0: u32 = 0;
-let g_pub1: u32 = 0;
-let g_sec0: u32 = 0;
-let g_sec1: u32 = 0;
-let g_deck: u32 = 0;
-let g_used0: i32 = 0;
-let g_used1: i32 = 0;
-let g_pending: i32 = 0;
-let g_pendProv: i32 = 0;
-let g_pend3: u32 = 0;
-let g_pendL: u32 = 0;
-let g_pendR: u32 = 0;
-let g_active: i32 = 0;
-let g_myPid: i32 = 0;
+const cand_buf = new StaticArray<i32>(MAX_LEGAL_SIM);
 
-const legal_buf = new StaticArray<i32>(MAX_LEGAL);
-let legal_cnt: i32 = 0;
+// --------- 解析得到的“当前轮根状态”常量（每次调用入口重建）--------------
+let g_baseBoard: Int8Array = new Int8Array(7);
+let g_myHandPack: u32 = 0;
+let g_myHandCount: i32 = 0;
+let g_myUsedInit: i32 = 0;
+let g_oppUsedInit: i32 = 0;
+let g_myRegionKnown: u32 = 0;
+let g_oppRegionKnown: u32 = 0;
+let g_myDiscardKnown: u32 = 0;
+let g_K_oppType1Unknown: i32 = 0; // 对手 past type1 的 X 数（即会进入对手区域的未知牌数量）
+let g_D_oppType2DiscardUnknown: i32 = 0; // 对手 past type2 的 X 数（即已弃掉的未知牌数量）
 
-function board_to_p1_view(boardMe: Int8Array, myPid: i32, out: Int8Array): void {
-  for (let i = 0; i < 7; i++) {
-    out[i] = myPid == 0 ? boardMe[i] : -boardMe[i];
-  }
-}
+let g_pendingKind: i32 = 0; // 0 none, 3 gift pending, 4 compete pending
+let g_pendingProvPid: i32 = 1; // pending provider pid: 0(me) or 1(opp)
+let g_pendingGiftPack: u32 = 0; // when kind=3
+let g_pendingLeftPack: u32 = 0; // when kind=4
+let g_pendingRightPack: u32 = 0; // when kind=4
+let g_pendingLeft0: i32 = 0;
+let g_pendingLeft1: i32 = 0;
+let g_pendingRight0: i32 = 0;
+let g_pendingRight1: i32 = 0;
 
-function update_board_from_areas(): void {
-  for (let i = 0; i < 7; i++) {
-    const a0 = getc(g_pub0, i) + getc(g_sec0, i);
-    const a1 = getc(g_pub1, i) + getc(g_sec1, i);
-    if (a0 > a1) g_boardP1[i] = 1;
-    else if (a0 < a1) g_boardP1[i] = -1;
-    else g_boardP1[i] = 0;
-  }
-}
+let g_oppHandSize: i32 = 0;
+let g_deckLeftSize: i32 = 0;
+let g_roundForJudge: i32 = 1;
 
-function remove_cards_from(h: u32, a: i32, b: i32, c: i32, d: i32, n: i32): u32 {
-  let x = h;
-  if (n >= 1) x = addc(x, a, -1);
-  if (n >= 2) x = addc(x, b, -1);
-  if (n >= 3) x = addc(x, c, -1);
-  if (n >= 4) x = addc(x, d, -1);
-  return x;
-}
+let g_myPid: i32 = 0; // 当前求解器视角 pid=0 恒定（我方）
+let g_pendingChooserIsMe: bool = false;
 
-function can_take(h: u32, a: i32, b: i32, c: i32, d: i32, n: i32): bool {
-  if (n >= 1 && getc(h, a) <= 0) return false;
-  if (n >= 2 && getc(h, b) <= 0) return false;
-  if (n >= 3 && getc(h, c) <= 0) return false;
-  if (n >= 4 && getc(h, d) <= 0) return false;
-  return true;
-}
-
-function draw_one_card(): void {
-  const t = total_cards(g_deck);
-  if (t <= 0) return;
-  const pick = rand_below(t);
-  const card = draw_nth_from_pack(g_deck, pick);
-  g_deck = remove_one_of(g_deck, card);
-  if (g_active == 0) g_hand0 = addc(g_hand0, card, 1);
-  else g_hand1 = addc(g_hand1, card, 1);
-}
-
-function has_action(pid: i32, typ: i32): bool {
-  const bit = 1 << (typ - 1);
-  return ((pid == 0 ? g_used0 : g_used1) & bit) == 0;
-}
-
-function use_action(pid: i32, typ: i32): void {
-  const bit = 1 << (typ - 1);
-  if (pid == 0) g_used0 |= bit;
-  else g_used1 |= bit;
-}
-
-function apply_gift_resolve(chooser: i32, letter: i32): void {
-  const rest = remove_one_of(g_pend3, letter);
-  if (chooser == 0) {
-    g_pub0 = addc(g_pub0, letter, 1);
-    g_pub1 = add_multiset(g_pub1, rest);
-  } else {
-    g_pub1 = addc(g_pub1, letter, 1);
-    g_pub0 = add_multiset(g_pub0, rest);
-  }
-  g_pending = 0;
-  g_active = chooser;
-}
-
-function apply_compete_resolve(chooser: i32, side: i32): void {
-  const chosen = side == 0 ? g_pendL : g_pendR;
-  const other = side == 0 ? g_pendR : g_pendL;
-  if (chooser == 0) {
-    g_pub0 = add_multiset(g_pub0, chosen);
-    g_pub1 = add_multiset(g_pub1, other);
-  } else {
-    g_pub1 = add_multiset(g_pub1, chosen);
-    g_pub0 = add_multiset(g_pub0, other);
-  }
-  g_pending = 0;
-  g_active = chooser;
-}
-
-function apply_choice_code(code: i32): void {
-  const k = act_kind(code);
-  const chooser = 1 - g_pendProv;
-  if (k == 5) {
-    const idx = (code >> 8) & 255;
-    let pick = -1;
-    for (let i = 0; i < 7; i++) {
-      const cnt = getc(g_pend3, i);
-      for (let j = 0; j < cnt; j++) {
-        pick++;
-        if (pick == idx) {
-          apply_gift_resolve(chooser, i);
-          return;
-        }
-      }
-    }
-  } else if (k == 6) {
-    const side = (code >> 8) & 255;
-    apply_compete_resolve(chooser, side);
-  }
-}
-
-function apply_normal_type(pid: i32, typ: i32, a: i32, b: i32, c: i32, d: i32): void {
-  if (typ == 1) {
-    if (pid == 0) {
-      g_hand0 = remove_one_of(g_hand0, a);
-      g_sec0 = addc(g_sec0, a, 1);
-    } else {
-      g_hand1 = remove_one_of(g_hand1, a);
-      g_sec1 = addc(g_sec1, a, 1);
-    }
-    use_action(pid, 1);
-    g_active = 1 - pid;
-  } else if (typ == 2) {
-    if (pid == 0) g_hand0 = remove_cards_from(g_hand0, a, b, 0, 0, 2);
-    else g_hand1 = remove_cards_from(g_hand1, a, b, 0, 0, 2);
-    use_action(pid, 2);
-    g_active = 1 - pid;
-  } else if (typ == 3) {
-    if (pid == 0) g_hand0 = remove_cards_from(g_hand0, a, b, c, 0, 3);
-    else g_hand1 = remove_cards_from(g_hand1, a, b, c, 0, 3);
-    use_action(pid, 3);
-    g_pending = 3;
-    g_pendProv = pid;
-    g_pend3 = setc(setc(setc(0, a, 1), b, 1), c, 1);
-  } else if (typ == 4) {
-    if (pid == 0) g_hand0 = remove_cards_from(g_hand0, a, b, c, d, 4);
-    else g_hand1 = remove_cards_from(g_hand1, a, b, c, d, 4);
-    use_action(pid, 4);
-    g_pending = 4;
-    g_pendProv = pid;
-    g_pendL = setc(setc(0, a, 1), b, 1);
-    g_pendR = setc(setc(0, c, 1), d, 1);
-  }
-}
-
-function apply_packed_play(code: i32): void {
-  const k = act_kind(code);
-  const pid = g_active;
-  if (k == 1) apply_normal_type(pid, 1, (code >> 8) & 255, 0, 0, 0);
-  else if (k == 2)
-    apply_normal_type(pid, 2, (code >> 8) & 15, (code >> 12) & 15, 0, 0);
-  else if (k == 3)
-    apply_normal_type(pid, 3, (code >> 8) & 15, (code >> 12) & 15, (code >> 16) & 15, 0);
-  else if (k == 4)
-    apply_normal_type(
-      pid,
-      4,
-      (code >> 8) & 15,
-      (code >> 12) & 15,
-      (code >> 16) & 15,
-      (code >> 20) & 15
-    );
-}
-
-function round_local_finished(): bool {
-  return g_used0 == 15 && g_used1 == 15 && g_pending == 0;
-}
-
-function match_terminal_value_for_me(): f32 {
-  const j = judge_board_p1(g_boardP1, g_match_round >= 3 ? 3 : g_match_round);
-  if (j == 2) return 0.5;
-  if (j == 0) return 0.45;
-  if (g_myPid == 0) {
-    if (j == 1) return 1.0;
-    return 0.0;
-  } else {
-    if (j == -1) return 1.0;
-    return 0.0;
-  }
-}
-
-function start_new_round_after_scoring(): void {
-  update_board_from_areas();
-  const j = judge_board_p1(g_boardP1, g_match_round);
-  if (j == 1 || j == -1 || j == 2) {
-    g_match_round = 99;
-    return;
-  }
-  if (g_match_round >= 3) {
-    g_match_round = 99;
-    return;
-  }
-  g_match_round++;
-  g_start = 1 - g_start;
-  g_hand0 = 0;
-  g_hand1 = 0;
-  g_pub0 = 0;
-  g_pub1 = 0;
-  g_sec0 = 0;
-  g_sec1 = 0;
-  g_used0 = 0;
-  g_used1 = 0;
-  g_pending = 0;
-  g_deck = FULL_PACK;
-  const bi = rand_below(21);
-  g_deck = remove_one_of(g_deck, bi);
-  g_active = g_start;
-  for (let k = 0; k < 6; k++) draw_one_card();
-  g_active = 1 - g_start;
-  for (let k = 0; k < 6; k++) draw_one_card();
-  g_active = g_start;
-}
-
-function sim_step(code: i32): void {
-  const k = act_kind(code);
-  if (k == 5 || k == 6) {
-    apply_choice_code(code);
-    return;
-  }
-  if (g_pending == 0) draw_one_card();
-  apply_packed_play(code);
-  if (g_pending == 3 || g_pending == 4) g_active = 1 - g_pendProv;
-}
-
-function enumerate_moves(forRootPlayer: bool): void {
-  legal_cnt = 0;
-  if (g_pending != 0) {
-    const chooser = 1 - g_pendProv;
-    if (forRootPlayer && chooser != g_myPid) return;
-    if (g_pending == 3) {
-      let idx = 0;
-      for (let i = 0; i < 7; i++) {
-        const cnt = getc(g_pend3, i);
-        for (let j = 0; j < cnt; j++) {
-          legal_buf[legal_cnt++] = pack_ch3(idx);
-          idx++;
-        }
-      }
-    } else {
-      legal_buf[legal_cnt++] = pack_ch4(0);
-      legal_buf[legal_cnt++] = pack_ch4(1);
-    }
-    return;
-  }
-  const pid = g_active;
-  if (forRootPlayer && pid != g_myPid) return;
-  for (let typ = 1; typ <= 4; typ++) {
-    if (!has_action(pid, typ)) continue;
-    const h = pid == 0 ? g_hand0 : g_hand1;
-    if (typ == 1) {
-      for (let c = 0; c < 7; c++) {
-        if (getc(h, c) <= 0) continue;
-        legal_buf[legal_cnt++] = pack_play1(c);
-      }
-    } else if (typ == 2) {
-      for (let a = 0; a < 7; a++) {
-        for (let b = a; b < 7; b++) {
-          if (a == b) {
-            if (getc(h, a) < 2) continue;
-          } else {
-            if (getc(h, a) < 1 || getc(h, b) < 1) continue;
-          }
-          legal_buf[legal_cnt++] = pack_play2(a, b);
-        }
-      }
-    } else if (typ == 3) {
-      for (let a = 0; a < 7; a++) {
-        for (let b = a; b < 7; b++) {
-          for (let c = b; c < 7; c++) {
-            let ok = true;
-            if (a == b && b == c) {
-              if (getc(h, a) < 3) ok = false;
-            } else if (a == b) {
-              if (getc(h, a) < 2 || getc(h, c) < 1) ok = false;
-            } else if (b == c) {
-              if (getc(h, a) < 1 || getc(h, b) < 2) ok = false;
-            } else {
-              if (getc(h, a) < 1 || getc(h, b) < 1 || getc(h, c) < 1) ok = false;
-            }
-            if (!ok) continue;
-            legal_buf[legal_cnt++] = pack_play3(a, b, c);
-          }
-        }
-      }
-    } else {
-      for (let n0 = 0; n0 < 7; n0++) {
-        for (let n1 = 0; n1 < 7; n1++) {
-          for (let n2 = 0; n2 < 7; n2++) {
-            for (let n3 = 0; n3 < 7; n3++) {
-              if (!can_take(h, n0, n1, n2, n3, 4)) continue;
-              legal_buf[legal_cnt++] = pack_play4(n0, n1, n2, n3);
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-function enumerate_moves_any(): void {
-  legal_cnt = 0;
-  if (g_pending != 0) {
-    if (g_pending == 3) {
-      let idx = 0;
-      for (let i = 0; i < 7; i++) {
-        const cnt = getc(g_pend3, i);
-        for (let j = 0; j < cnt; j++) {
-          legal_buf[legal_cnt++] = pack_ch3(idx);
-          idx++;
-        }
-      }
-    } else {
-      legal_buf[legal_cnt++] = pack_ch4(0);
-      legal_buf[legal_cnt++] = pack_ch4(1);
-    }
-    return;
-  }
-  const pid = g_active;
-  for (let typ = 1; typ <= 4; typ++) {
-    if (!has_action(pid, typ)) continue;
-    const h = pid == 0 ? g_hand0 : g_hand1;
-    if (typ == 1) {
-      for (let c = 0; c < 7; c++) {
-        if (getc(h, c) <= 0) continue;
-        legal_buf[legal_cnt++] = pack_play1(c);
-      }
-    } else if (typ == 2) {
-      for (let a = 0; a < 7; a++) {
-        for (let b = a; b < 7; b++) {
-          if (a == b) {
-            if (getc(h, a) < 2) continue;
-          } else {
-            if (getc(h, a) < 1 || getc(h, b) < 1) continue;
-          }
-          legal_buf[legal_cnt++] = pack_play2(a, b);
-        }
-      }
-    } else if (typ == 3) {
-      for (let a = 0; a < 7; a++) {
-        for (let b = a; b < 7; b++) {
-          for (let c = b; c < 7; c++) {
-            let ok = true;
-            if (a == b && b == c) {
-              if (getc(h, a) < 3) ok = false;
-            } else if (a == b) {
-              if (getc(h, a) < 2 || getc(h, c) < 1) ok = false;
-            } else if (b == c) {
-              if (getc(h, a) < 1 || getc(h, b) < 2) ok = false;
-            } else {
-              if (getc(h, a) < 1 || getc(h, b) < 1 || getc(h, c) < 1) ok = false;
-            }
-            if (!ok) continue;
-            legal_buf[legal_cnt++] = pack_play3(a, b, c);
-          }
-        }
-      }
-    } else {
-      for (let n0 = 0; n0 < 7; n0++) {
-        for (let n1 = 0; n1 < 7; n1++) {
-          for (let n2 = 0; n2 < 7; n2++) {
-            for (let n3 = 0; n3 < 7; n3++) {
-              if (!can_take(h, n0, n1, n2, n3, 4)) continue;
-              legal_buf[legal_cnt++] = pack_play4(n0, n1, n2, n3);
-            }
-          }
-        }
-      }
-    }
-  }
-}
-
-function char_idx(ch: i32): i32 {
+// --------- pack/idx 编码：A..G -> 0..6 --------------------------------------
+@inline function char_idx(ch: i32): i32 {
+  // 'A'(65) -> 0, ..., 'G'(71)->6
   if (ch >= 65 && ch <= 71) return ch - 65;
   return -1;
 }
 
-function parse_cards(s: string): u32 {
+function parse_cards_to_pack(cards_str: string): u32 {
   let p: u32 = 0;
-  for (let i = 0; i < s.length; i++) {
-    const c = char_idx(s.charCodeAt(i));
+  for (let i = 0; i < cards_str.length; i++) {
+    const c = char_idx(cards_str.charCodeAt(i));
     if (c >= 0) p = addc(p, c, 1);
   }
   return p;
 }
 
-function remove_unknown_one(h: u32): u32 {
-  for (let i = 0; i < 7; i++) {
-    if (getc(h, i) > 0) return addc(h, i, -1);
-  }
-  return h;
+function parse_letter(token: string, pos: i32): i32 {
+  return char_idx(token.charCodeAt(pos));
 }
 
-function simulate_history_attempt(
-  segs: Array<string>,
-  myPid: i32,
-  targetHand: u32,
-  startPl: i32,
-  seed: u32,
-  boardP1: Int8Array,
-  matchRound: i32
-): bool {
-  rng_state = seed;
-  g_myPid = myPid;
-  g_match_round = matchRound;
-  g_start = startPl;
-  g_active = startPl;
-  g_used0 = 0;
-  g_used1 = 0;
-  g_pending = 0;
-  g_pub0 = 0;
-  g_pub1 = 0;
-  g_sec0 = 0;
-  g_sec1 = 0;
-  for (let i = 0; i < 7; i++) g_boardP1[i] = boardP1[i];
-
-  let d = FULL_PACK;
-  const bi = rand_below(21);
-  d = remove_one_of(d, bi);
-  let h0: u32 = 0;
-  let h1: u32 = 0;
-  for (let k = 0; k < 6; k++) {
-    const t = total_cards(d);
-    const pick = rand_below(t);
-    const c = draw_nth_from_pack(d, pick);
-    d = remove_one_of(d, c);
-    h0 = addc(h0, c, 1);
+function pack_from_letters(token: string, start: i32, len: i32): u32 {
+  let p: u32 = 0;
+  for (let i = 0; i < len; i++) {
+    const idx = char_idx(token.charCodeAt(start + i));
+    if (idx >= 0) p = addc(p, idx, 1);
   }
-  for (let k = 0; k < 6; k++) {
-    const t = total_cards(d);
-    const pick = rand_below(t);
-    const c = draw_nth_from_pack(d, pick);
-    d = remove_one_of(d, c);
-    h1 = addc(h1, c, 1);
-  }
-  g_hand0 = h0;
-  g_hand1 = h1;
-  g_deck = d;
+  return p;
+}
 
-  for (let si = 0; si < segs.length; si++) {
-    let seg = segs[si];
+function make_used_bit(typ: i32): i32 {
+  return 1 << (typ - 1);
+}
+
+function enough3(hand: u32, a: i32, b: i32, c: i32): bool {
+  if (a == b && b == c) return getc(hand, a) >= 3;
+  if (a == b) return getc(hand, a) >= 2 && getc(hand, c) >= 1;
+  if (b == c) return getc(hand, b) >= 2 && getc(hand, a) >= 1;
+  return getc(hand, a) >= 1 && getc(hand, b) >= 1 && getc(hand, c) >= 1;
+}
+
+function enough4(hand: u32, a: i32, b: i32, c: i32, d: i32): bool {
+  // 通用但稳定：按 idx 统计需求次数
+  for (let i = 0; i < 7; i++) {
+    let need = 0;
+    if (i == a) need++;
+    if (i == b) need++;
+    if (i == c) need++;
+    if (i == d) need++;
+    if (need > getc(hand, i)) return false;
+  }
+  return true;
+}
+
+function same_pack2(a: u32, b: u32): bool {
+  return a == b;
+}
+
+// --------- 从 history 重建根状态常量（用于 determinization + rollout）----
+function parse_root_state(history_str: string, cards_str: string, boardMy: Int8Array): bool {
+  // reset
+  g_myHandPack = parse_cards_to_pack(cards_str);
+  g_myHandCount = total_cards(g_myHandPack);
+  for (let i = 0; i < 7; i++) g_baseBoard[i] = boardMy[i];
+  g_roundForJudge = infer_round(boardMy);
+
+  g_myUsedInit = 0;
+  g_oppUsedInit = 0;
+  g_myRegionKnown = 0;
+  g_oppRegionKnown = 0;
+  g_myDiscardKnown = 0;
+  g_K_oppType1Unknown = 0;
+  g_D_oppType2DiscardUnknown = 0;
+
+  g_pendingKind = 0;
+  g_pendingGiftPack = 0;
+  g_pendingLeftPack = 0;
+  g_pendingRightPack = 0;
+  g_pendingLeft0 = 0;
+  g_pendingLeft1 = 0;
+  g_pendingRight0 = 0;
+  g_pendingRight1 = 0;
+  g_pendingProvPid = 1;
+  g_pendingChooserIsMe = false;
+
+  // history tokens（每段都是一次“正常行动”记录，响应是加在同一段后面的 -choice）
+  const segs = history_str.split(" ");
+  let m = 0;
+  for (let i = 0; i < segs.length; i++) if (segs[i].length > 0) m++;
+  if (m == 0) {
+    // 初始：没有已执行的正常行动；现在一定是我方先手的正常行动选择
+    g_pendingKind = 0;
+    g_pendingChooserIsMe = true;
+    g_myUsedInit = 0;
+    g_oppUsedInit = 0;
+    g_myRegionKnown = 0;
+    g_oppRegionKnown = 0;
+    g_myDiscardKnown = 0;
+    g_K_oppType1Unknown = 0;
+    g_D_oppType2DiscardUnknown = 0;
+    // 此时对手手牌/牌库大小：
+    // deck: 初始弃 1 后剩 8；还没进行任何正常行动（m=0），但现在我方已摸到“第一个行动”的那张牌
+    // 所以 deckLeft = 8 - m - 1 = 7
+    g_oppHandSize = 6; // 对手还没行动，手牌仍是 6
+    g_deckLeftSize = 7;
+    return true;
+  }
+
+  // 计算 token 序号映射（忽略空段）
+  let last = "";
+  let idx_map = new StaticArray<i32>(m); // 记录原 segs 索引（new 但只在入口一次，不在热循环）
+  let ptr = 0;
+  for (let i = 0; i < segs.length; i++) {
+    const t = segs[i].trim();
+    if (t.length == 0) continue;
+    idx_map[ptr++] = i;
+    last = t;
+  }
+
+  // pending 检测：最后一段是 3/4 且没有 '-'
+  let typLast: i32 = last.length > 0 ? last.charCodeAt(0) - 48 : 0;
+  const dashPos = last.indexOf("-");
+  if ((typLast == 3 || typLast == 4) && dashPos < 0) {
+    g_pendingKind = typLast;
+    g_pendingChooserIsMe = true;
+    // provider 是最后一个 normal action 的执行者；因为 chooser=当前决策方(me)，因此 provider 必是对手
+    g_pendingProvPid = 1;
+    if (g_pendingKind == 3) {
+      // last = "3ABC"
+      g_pendingGiftPack = pack_from_letters(last, 1, 3);
+    } else {
+      // last = "4ABCD" -> left pair=AB, right pair=CD
+      g_pendingLeft0 = parse_letter(last, 1);
+      g_pendingLeft1 = parse_letter(last, 2);
+      g_pendingRight0 = parse_letter(last, 3);
+      g_pendingRight1 = parse_letter(last, 4);
+      g_pendingLeftPack = pack2(g_pendingLeft0, g_pendingLeft1);
+      g_pendingRightPack = pack2(g_pendingRight0, g_pendingRight1);
+    }
+  } else {
+    g_pendingKind = 0;
+    g_pendingChooserIsMe = true; // 现在决策方是 active(player)（正常行动选择），也可视为“chooser”
+  }
+
+  // startPlayer：因为当前决策方为“下一次出牌/响应”的决策者
+  // 并且 normal action 交替发生，所以 startPlayerIsMe = (m % 2 == 0)。
+  const startPlayerIsMe: bool = (m % 2 == 0);
+
+  // 统计 my/opp 已使用 action 类型、已确定区域计数（已完成动作），并计算 X 数
+  let actionsTakenMe = 0;
+  let actionsTakenOpp = 0;
+  let consumedMe = 0;
+  let consumedOpp = 0;
+
+  // 预解析：如果 pending 存在，最后一段跳过区域结算（还没分配到区域）
+  let pendingIndex = -1;
+  if (g_pendingKind != 0) pendingIndex = m - 1;
+
+  for (let i = 0; i < m; i++) {
+    const seg = segs[idx_map[i]].trim();
     if (seg.length == 0) continue;
+    const typ = seg.charCodeAt(0) - 48;
+    const actorIsMe = ((i % 2) == 0) == startPlayerIsMe;
 
-    if (g_pending != 0) {
-      if (seg.charCodeAt(0) != 45) return false;
-      const tail = seg.substring(1);
-      if (g_pending == 3) {
-        if (tail.length != 1) return false;
-        const letter = char_idx(tail.charCodeAt(0));
-        let idx = 0;
-        let found = false;
-        for (let i = 0; i < 7; i++) {
-          const cnt = getc(g_pend3, i);
-          for (let j = 0; j < cnt; j++) {
-            if (i == letter) {
-              apply_choice_code(pack_ch3(idx));
-              found = true;
-              break;
-            }
-            idx++;
-          }
-          if (found) break;
-        }
-        if (!found) return false;
-      } else {
-        if (tail.length != 2) return false;
-        const c0 = char_idx(tail.charCodeAt(0));
-        const c1 = char_idx(tail.charCodeAt(1));
-        let s0 = 0;
-        if (getc(g_pendL, c0) > 0) s0++;
-        if (getc(g_pendL, c1) > 0) s0++;
-        const side = s0 == 2 ? 0 : 1;
-        apply_choice_code(pack_ch4(side));
-      }
-      continue;
+    if (actorIsMe) {
+      actionsTakenMe++;
+      consumedMe += typ;
+      g_myUsedInit |= make_used_bit(typ);
+    } else {
+      actionsTakenOpp++;
+      consumedOpp += typ;
+      g_oppUsedInit |= make_used_bit(typ);
     }
 
-    const ds = seg.indexOf("-");
-    let main = ds >= 0 ? seg.substring(0, ds) : seg;
-    let extra = ds >= 0 ? seg.substring(ds + 1) : "";
-    if (main.length < 2) return false;
-
-    if (g_pending == 0) draw_one_card();
-
-    const typ = main.charCodeAt(0) - 48;
-    const actor = g_active;
-    const pid = actor;
+    // pending 的最后一段：不做区域更新
+    if (i == pendingIndex) continue;
 
     if (typ == 1) {
-      const ch = main.charCodeAt(1);
-      if (ch != 88) {
-        const c = char_idx(ch);
-        if (pid == 0) g_hand0 = remove_one_of(g_hand0, c);
-        else g_hand1 = remove_one_of(g_hand1, c);
-        if (pid == 0) g_sec0 = addc(g_sec0, c, 1);
-        else g_sec1 = addc(g_sec1, c, 1);
+      // "1X" or "1A"
+      const ch = seg.charCodeAt(1);
+      const c = char_idx(ch);
+      if (actorIsMe) {
+        if (c >= 0) g_myRegionKnown = addc(g_myRegionKnown, c, 1);
       } else {
-        if (pid == 0) g_hand0 = remove_unknown_one(g_hand0);
-        else g_hand1 = remove_unknown_one(g_hand1);
+        // 对手在我方视角永远是 X
+        g_K_oppType1Unknown += 1;
       }
-      use_action(pid, 1);
-      g_active = 1 - actor;
     } else if (typ == 2) {
-      for (let k = 1; k < main.length; k++) {
-        const ch = main.charCodeAt(k);
-        if (ch != 88) {
-          const c = char_idx(ch);
-          if (pid == 0) g_hand0 = remove_one_of(g_hand0, c);
-          else g_hand1 = remove_one_of(g_hand1, c);
-        } else {
-          if (pid == 0) g_hand0 = remove_unknown_one(g_hand0);
-          else g_hand1 = remove_unknown_one(g_hand1);
-        }
+      // "2XX" or "2BC"
+      if (actorIsMe) {
+        const c0 = char_idx(seg.charCodeAt(1));
+        const c1 = char_idx(seg.charCodeAt(2));
+        g_myDiscardKnown = addc(g_myDiscardKnown, c0, 1);
+        g_myDiscardKnown = addc(g_myDiscardKnown, c1, 1);
+      } else {
+        // 对手视角是 "XX"
+        g_D_oppType2DiscardUnknown += 2;
       }
-      use_action(pid, 2);
-      g_active = 1 - actor;
     } else if (typ == 3) {
-      const body = main.substring(1);
-      if (body.length != 3) return false;
-      const a = char_idx(body.charCodeAt(0));
-      const b = char_idx(body.charCodeAt(1));
-      const c2 = char_idx(body.charCodeAt(2));
-      if (pid == 0) g_hand0 = remove_cards_from(g_hand0, a, b, c2, 0, 3);
-      else g_hand1 = remove_cards_from(g_hand1, a, b, c2, 0, 3);
-      use_action(pid, 3);
-      g_pend3 = setc(setc(setc(0, a, 1), b, 1), c2, 1);
-      g_pendProv = pid;
-      g_pending = 3;
-      if (extra.length == 1) {
-        const letter = char_idx(extra.charCodeAt(0));
-        let idx = 0;
-        let ok = false;
-        for (let i = 0; i < 7; i++) {
-          const cnt = getc(g_pend3, i);
-          for (let j = 0; j < cnt; j++) {
-            if (i == letter) {
-              apply_choice_code(pack_ch3(idx));
-              ok = true;
-              break;
-            }
-            idx++;
-          }
-          if (ok) break;
-        }
-        if (!ok) return false;
-      } else g_active = 1 - pid;
+      // "3ABC-D"（resolved）
+      const dash = seg.indexOf("-");
+      if (dash < 0) return false;
+      const choiceCh = char_idx(seg.charCodeAt(dash + 1));
+      // offer cards
+      const oa = char_idx(seg.charCodeAt(1));
+      const ob = char_idx(seg.charCodeAt(2));
+      const oc = char_idx(seg.charCodeAt(3));
+      let offered = pack3(oa, ob, oc);
+      let remaining = offered;
+      remaining = addc(remaining, choiceCh, -1);
+      const chooserIsMe = !actorIsMe;
+      if (chooserIsMe) {
+        g_myRegionKnown = addc(g_myRegionKnown, choiceCh, 1);
+        g_oppRegionKnown = add_multiset_inc(g_oppRegionKnown, remaining);
+      } else {
+        g_oppRegionKnown = addc(g_oppRegionKnown, choiceCh, 1);
+        g_myRegionKnown = add_multiset_inc(g_myRegionKnown, remaining);
+      }
     } else if (typ == 4) {
-      const body = main.substring(1);
-      if (body.length != 4) return false;
-      const n0 = char_idx(body.charCodeAt(0));
-      const n1 = char_idx(body.charCodeAt(1));
-      const n2 = char_idx(body.charCodeAt(2));
-      const n3 = char_idx(body.charCodeAt(3));
-      if (pid == 0) g_hand0 = remove_cards_from(g_hand0, n0, n1, n2, n3, 4);
-      else g_hand1 = remove_cards_from(g_hand1, n0, n1, n2, n3, 4);
-      use_action(pid, 4);
-      g_pendL = setc(setc(0, n0, 1), n1, 1);
-      g_pendR = setc(setc(0, n2, 1), n3, 1);
-      g_pendProv = pid;
-      g_pending = 4;
-      if (extra.length == 2) {
-        const c0 = char_idx(extra.charCodeAt(0));
-        const c1 = char_idx(extra.charCodeAt(1));
-        let s0 = 0;
-        if (getc(g_pendL, c0) > 0) s0++;
-        if (getc(g_pendL, c1) > 0) s0++;
-        const side = s0 == 2 ? 0 : 1;
-        apply_choice_code(pack_ch4(side));
-      } else g_active = 1 - pid;
-    } else return false;
-
+      // "4ABCD-XY"（resolved）
+      const dash = seg.indexOf("-");
+      if (dash < 0) return false;
+      const xa = char_idx(seg.charCodeAt(dash + 1));
+      const xb = char_idx(seg.charCodeAt(dash + 2));
+      const la = char_idx(seg.charCodeAt(1));
+      const lb = char_idx(seg.charCodeAt(2));
+      const ra = char_idx(seg.charCodeAt(3));
+      const rb = char_idx(seg.charCodeAt(4));
+      const leftPack = pack2(la, lb);
+      const rightPack = pack2(ra, rb);
+      const choicePack = pack2(xa, xb);
+      const chosenIsLeft = same_pack2(choicePack, leftPack);
+      const chooserIsMe = !actorIsMe;
+      if (chooserIsMe) {
+        if (chosenIsLeft) {
+          g_myRegionKnown = add_multiset_inc(g_myRegionKnown, leftPack);
+          g_oppRegionKnown = add_multiset_inc(g_oppRegionKnown, rightPack);
+        } else {
+          g_myRegionKnown = add_multiset_inc(g_myRegionKnown, rightPack);
+          g_oppRegionKnown = add_multiset_inc(g_oppRegionKnown, leftPack);
+        }
+      } else {
+        // chooser is opp: swap
+        if (chosenIsLeft) {
+          g_oppRegionKnown = add_multiset_inc(g_oppRegionKnown, leftPack);
+          g_myRegionKnown = add_multiset_inc(g_myRegionKnown, rightPack);
+        } else {
+          g_oppRegionKnown = add_multiset_inc(g_oppRegionKnown, rightPack);
+          g_myRegionKnown = add_multiset_inc(g_myRegionKnown, leftPack);
+        }
+      }
+    } else {
+      return false;
+    }
   }
 
-  const hm = myPid == 0 ? g_hand0 : g_hand1;
-  return hm == targetHand;
+  // 计算当前 decision 时的对手手牌大小、deck 剩余大小
+  // m = normal actions executed count
+  // pendingKind=0 时：我方是 active，且已摸到“当前行动那张牌”（因此 deckLeft 要再 -1）
+  if (g_pendingKind == 0) {
+    // me active already drawn
+    const myNeed = 6 + actionsTakenMe - consumedMe + 1;
+    if (myNeed != g_myHandCount) {
+      // 用于合法性推断；不强行失败（可能因 infer_round/解析等差异），但若差异巨大则直接失败
+      if (myNeed - g_myHandCount > 2 || g_myHandCount - myNeed > 2) return false;
+    }
+    g_oppHandSize = 6 + actionsTakenOpp - consumedOpp;
+    g_deckLeftSize = 8 - m - 1;
+  } else {
+    // pending response: no draw
+    const myNeed2 = 6 + actionsTakenMe - consumedMe;
+    if (myNeed2 != g_myHandCount) {
+      if (myNeed2 - g_myHandCount > 2 || g_myHandCount - myNeed2 > 2) return false;
+    }
+    g_oppHandSize = 6 + actionsTakenOpp - consumedOpp;
+    g_deckLeftSize = 8 - m;
+  }
+
+  if (g_oppHandSize < 0 || g_deckLeftSize < 0) return false;
+  return true;
 }
 
-function infer_match_round(boardMe: Int8Array): i32 {
-  let nz = 0;
+// 为避免在历史解析里写重复循环：把 multiset src 加到 dst 中
+function add_multiset_inc(dst: u32, src: u32): u32 {
+  let p = dst;
   for (let i = 0; i < 7; i++) {
-    if (boardMe[i] != 0) nz++;
+    const v = getc(src, i);
+    if (v != 0) p = addc(p, i, v);
   }
-  if (nz <= 2) return 1;
-  if (nz <= 5) return 2;
-  return 3;
+  return p;
 }
 
-const SNAP_LEN: i32 = 7 + 20;
-const snap_store = new StaticArray<i32>(SNAP_LEN);
+// --------- root legal actions 构造 ------------------------------------------
+function build_root_actions(): i32 {
+  let cnt = 0;
 
-function snapshot_write(): void {
-  let o = 0;
-  for (let i = 0; i < 7; i++) snap_store[o++] = g_boardP1[i];
-  snap_store[o++] = g_match_round;
-  snap_store[o++] = g_start;
-  snap_store[o++] = i32(g_hand0);
-  snap_store[o++] = i32(g_hand1);
-  snap_store[o++] = i32(g_pub0);
-  snap_store[o++] = i32(g_pub1);
-  snap_store[o++] = i32(g_sec0);
-  snap_store[o++] = i32(g_sec1);
-  snap_store[o++] = i32(g_deck);
-  snap_store[o++] = g_used0;
-  snap_store[o++] = g_used1;
-  snap_store[o++] = g_pending;
-  snap_store[o++] = g_pendProv;
-  snap_store[o++] = i32(g_pend3);
-  snap_store[o++] = i32(g_pendL);
-  snap_store[o++] = i32(g_pendR);
-  snap_store[o++] = g_active;
-  snap_store[o++] = g_myPid;
-}
-
-function snapshot_read(): void {
-  let o = 0;
-  for (let i = 0; i < 7; i++) g_boardP1[i] = i8(snap_store[o++]);
-  g_match_round = snap_store[o++];
-  g_start = snap_store[o++];
-  g_hand0 = u32(snap_store[o++]);
-  g_hand1 = u32(snap_store[o++]);
-  g_pub0 = u32(snap_store[o++]);
-  g_pub1 = u32(snap_store[o++]);
-  g_sec0 = u32(snap_store[o++]);
-  g_sec1 = u32(snap_store[o++]);
-  g_deck = u32(snap_store[o++]);
-  g_used0 = snap_store[o++];
-  g_used1 = snap_store[o++];
-  g_pending = snap_store[o++];
-  g_pendProv = snap_store[o++];
-  g_pend3 = u32(snap_store[o++]);
-  g_pendL = u32(snap_store[o++]);
-  g_pendR = u32(snap_store[o++]);
-  g_active = snap_store[o++];
-  g_myPid = snap_store[o++];
-}
-
-const path_nodes = new StaticArray<i32>(MAX_PATH);
-let path_len: i32 = 0;
-
-function rollout(): f32 {
-  let steps = 0;
-  while (steps++ < 6000) {
-    const j = judge_board_p1(g_boardP1, g_match_round >= 3 ? 3 : g_match_round);
-    if (g_match_round >= 99 || j == 1 || j == -1 || j == 2) return match_terminal_value_for_me();
-
-    if (round_local_finished()) {
-      update_board_from_areas();
-      start_new_round_after_scoring();
-      continue;
-    }
-
-    enumerate_moves_any();
-    if (legal_cnt <= 0) return match_terminal_value_for_me();
-    const c = legal_buf[rand_below(legal_cnt)];
-    sim_step(c);
-  }
-  return 0.5;
-}
-
-function ucb_pick(parent: i32): i32 {
-  let best = -1;
-  let bestv = -1e10;
-  const pv = na_visits[parent] > 0 ? f32(na_visits[parent]) : 1;
-  const logp = Math.log(pv + 1) as f32;
-  const c = 1.41 as f32;
-  const atOpp = na_player[parent] == 1;
-  for (let li = 0; li < legal_cnt; li++) {
-    const a = legal_buf[li];
-    const ch = find_child_with_action(parent, a);
-    if (ch < 0) continue;
-    const nv = na_visits[ch];
-    const w = na_wins[ch];
-    const q = nv > 0 ? w / f32(nv) : 0.5 as f32;
-    const exploit = atOpp ? (1.0 as f32 - q) : q;
-    const bonus = nv > 0 ? c * Math.sqrt(logp / f32(nv)) as f32 : 1e9 as f32;
-    const u = exploit + bonus;
-    if (u > bestv) {
-      bestv = u;
-      best = ch;
-    }
-  }
-  return best;
-}
-
-function run_iteration(root: i32): void {
-  snapshot_read();
-  path_len = 0;
-  path_nodes[path_len++] = root;
-  let cur = root;
-  let depth = 0;
-  while (depth++ < 120) {
-    const j = judge_board_p1(g_boardP1, g_match_round >= 3 ? 3 : g_match_round);
-    if (g_match_round >= 99 || j == 1 || j == -1 || j == 2) break;
-
-    if (round_local_finished()) {
-      update_board_from_areas();
-      start_new_round_after_scoring();
-      continue;
-    }
-
-    enumerate_moves(true);
-    if (legal_cnt <= 0) break;
-
-    let unexpanded: i32 = -1;
-    for (let i = 0; i < legal_cnt; i++) {
-      const a = legal_buf[i];
-      if (find_child_with_action(cur, a) < 0) {
-        unexpanded = a;
-        break;
+  if (g_pendingKind == 3) {
+    // pending gift: chooser outputs "-X" (single letter)
+    for (let i = 0; i < 7; i++) {
+      if (getc(g_pendingGiftPack, i) > 0) {
+        if (cnt >= MAX_ROOT_ACTIONS) break;
+        root_actions[cnt++] = pack_resp_gift(i);
       }
     }
-
-    if (unexpanded >= 0) {
-      sim_step(unexpanded);
-      while (g_pending != 0) {
-        enumerate_moves_any();
-        sim_step(legal_buf[rand_below(legal_cnt)]);
-      }
-      const pl = i8(g_active == g_myPid ? 0 : 1);
-      const child = allocate_node(unexpanded, cur, pl);
-      if (child < 0) return;
-      path_nodes[path_len++] = child;
-      const r = rollout();
-      for (let i = 0; i < path_len; i++) {
-        const n = path_nodes[i];
-        na_visits[n] += 1;
-        na_wins[n] += r;
-      }
-      return;
-    }
-
-    const next = ucb_pick(cur);
-    if (next < 0) break;
-    const code = na_action[next];
-    sim_step(code);
-    while (g_pending != 0) {
-      enumerate_moves_any();
-      sim_step(legal_buf[rand_below(legal_cnt)]);
-    }
-    path_nodes[path_len++] = next;
-    cur = next;
+    if (cnt == 0) root_actions[cnt++] = pack_resp_gift(0);
+    return cnt;
   }
-  const r = rollout();
-  for (let i = 0; i < path_len; i++) {
-    const n = path_nodes[i];
-    na_visits[n] += 1;
-    na_wins[n] += r;
+
+  if (g_pendingKind == 4) {
+    // pending compete: chooser outputs "-AB" (choose left or right group)
+    root_actions[cnt++] = pack_resp_compete(0);
+    root_actions[cnt++] = pack_resp_compete(1);
+    return cnt;
   }
+
+  // normal action: enumerate from myHandPack and unused types
+  const hand = g_myHandPack;
+  // type1
+  if ((g_myUsedInit & 1) == 0) {
+    for (let i = 0; i < 7; i++) {
+      if (getc(hand, i) > 0) {
+        if (cnt < MAX_ROOT_ACTIONS) root_actions[cnt++] = pack_play1(i);
+      }
+    }
+  }
+  // type2
+  if (cnt < MAX_ROOT_ACTIONS && (g_myUsedInit & 2) == 0) {
+    for (let a = 0; a < 7; a++) {
+      for (let b = a; b < 7; b++) {
+        if (a == b) {
+          if (getc(hand, a) >= 2) {
+            root_actions[cnt++] = pack_play2(a, b);
+            if (cnt >= MAX_ROOT_ACTIONS) break;
+          }
+        } else {
+          if (getc(hand, a) >= 1 && getc(hand, b) >= 1) {
+            root_actions[cnt++] = pack_play2(a, b);
+            if (cnt >= MAX_ROOT_ACTIONS) break;
+          }
+        }
+      }
+      if (cnt >= MAX_ROOT_ACTIONS) break;
+    }
+  }
+
+  // type3
+  if (cnt < MAX_ROOT_ACTIONS && (g_myUsedInit & 4) == 0) {
+    for (let a = 0; a < 7; a++) {
+      for (let b = a; b < 7; b++) {
+        for (let c = b; c < 7; c++) {
+          if (!enough3(hand, a, b, c)) continue;
+          root_actions[cnt++] = pack_play3(a, b, c);
+          if (cnt >= MAX_ROOT_ACTIONS) break;
+        }
+        if (cnt >= MAX_ROOT_ACTIONS) break;
+      }
+      if (cnt >= MAX_ROOT_ACTIONS) break;
+    }
+  }
+
+  // type4（pair1: (a,b) pair2: (c,d)，都满足各自 a<=b, c<=d；整体仅限 enough4）
+  if (cnt < MAX_ROOT_ACTIONS && (g_myUsedInit & 8) == 0) {
+    for (let a = 0; a < 7; a++) {
+      for (let b = a; b < 7; b++) {
+        for (let c = 0; c < 7; c++) {
+          for (let d = c; d < 7; d++) {
+            if (!enough4(hand, a, b, c, d)) continue;
+            root_actions[cnt++] = pack_play4(a, b, c, d);
+            if (cnt >= MAX_ROOT_ACTIONS) break;
+          }
+          if (cnt >= MAX_ROOT_ACTIONS) break;
+        }
+        if (cnt >= MAX_ROOT_ACTIONS) break;
+      }
+      if (cnt >= MAX_ROOT_ACTIONS) break;
+    }
+  }
+
+  if (cnt == 0) cnt = 1;
+  if (cnt == 1 && g_pendingKind == 0 && (g_myUsedInit & 1) != 0) {
+    // 极端兜底：至少保证输出某个合法类型（选 type1 如果还没用过，否则退回 type2..）
+    // 由于这里已枚举，理应不会落到这。兜底返回 0。
+    root_actions[0] = pack_play1(0);
+  }
+  return cnt;
+}
+
+// --------- root code -> output string --------------------------------------
+function idx_to_char(i: i32): string {
+  return String.fromCharCode(65 + i);
 }
 
 function format_action(code: i32): string {
   const k = act_kind(code);
-  if (k == 5) {
+  if (g_pendingKind == 3 && k == 5) {
     const idx = (code >> 8) & 255;
-    let pick = -1;
-    for (let i = 0; i < 7; i++) {
-      const cnt = getc(g_pend3, i);
-      for (let j = 0; j < cnt; j++) {
-        pick++;
-        if (pick == idx) return "-" + String.fromCharCode(65 + i);
-      }
-    }
-    return "-A";
+    return "-" + idx_to_char(idx);
   }
-  if (k == 6) {
+  if (g_pendingKind == 4 && k == 6) {
     const side = (code >> 8) & 255;
     if (side == 0) {
-      let s = "-";
-      for (let i = 0; i < 7; i++) {
-        for (let t = 0; t < getc(g_pendL, i); t++) s += String.fromCharCode(65 + i);
-      }
-      return s;
+      return "-" + idx_to_char(g_pendingLeft0) + idx_to_char(g_pendingLeft1);
     } else {
-      let s = "-";
-      for (let i = 0; i < 7; i++) {
-        for (let t = 0; t < getc(g_pendR, i); t++) s += String.fromCharCode(65 + i);
-      }
-      return s;
+      return "-" + idx_to_char(g_pendingRight0) + idx_to_char(g_pendingRight1);
     }
   }
-  if (k == 1) return "1" + String.fromCharCode(65 + ((code >> 8) & 255));
-  if (k == 2) {
-    const a = (code >> 8) & 15;
-    const b = (code >> 12) & 15;
-    return "2" + String.fromCharCode(65 + a) + String.fromCharCode(65 + b);
+  if (g_pendingKind == 0) {
+    if (k == 1) {
+      const idx = (code >> 8) & 255;
+      return "1" + idx_to_char(idx);
+    }
+    if (k == 2) {
+      const a = (code >> 8) & 15;
+      const b = (code >> 12) & 15;
+      return "2" + idx_to_char(a) + idx_to_char(b);
+    }
+    if (k == 3) {
+      const a = (code >> 8) & 15;
+      const b = (code >> 12) & 15;
+      const c = (code >> 16) & 15;
+      return "3" + idx_to_char(a) + idx_to_char(b) + idx_to_char(c);
+    }
+    if (k == 4) {
+      const n0 = (code >> 8) & 15;
+      const n1 = (code >> 12) & 15;
+      const n2 = (code >> 16) & 15;
+      const n3 = (code >> 20) & 15;
+      return "4" + idx_to_char(n0) + idx_to_char(n1) + idx_to_char(n2) + idx_to_char(n3);
+    }
   }
-  if (k == 3) {
-    const a = (code >> 8) & 15;
-    const b = (code >> 12) & 15;
-    const c = (code >> 16) & 15;
-    return (
-      "3" + String.fromCharCode(65 + a) + String.fromCharCode(65 + b) + String.fromCharCode(65 + c)
-    );
-  }
-  if (k == 4) {
-    const n0 = (code >> 8) & 15;
-    const n1 = (code >> 12) & 15;
-    const n2 = (code >> 16) & 15;
-    const n3 = (code >> 20) & 15;
-    return (
-      "4" +
-      String.fromCharCode(65 + n0) +
-      String.fromCharCode(65 + n1) +
-      String.fromCharCode(65 + n2) +
-      String.fromCharCode(65 + n3)
-    );
-  }
-  return "1A";
+  return "1A"; // should not happen
 }
 
-export function hanamikoji_action(history_str: string, cards_str: string, board: Int8Array): string {
-  const t0 = Date.now();
-  rng_state ^= u32(t0) ^ u32(cards_str.length * 131);
+// --------- determinization（当前轮未知：对手手牌 + deck + 对手 past type1 的 X）----
+// 输出到 rollout 的局部变量（以参数传引用实现，避免 new）
+function determinize_current_round(
+  seed: u32,
+  out_myHand: u32,
+  out_oppHand: u32,
+  out_deck: u32,
+  out_myRegion: u32,
+  out_oppRegion: u32
+): void {
+  rng_state = seed;
 
-  const target = parse_cards(cards_str);
-  const segs = history_str.split(" ");
-  const boardP1work = new Int8Array(7);
-  const mr = infer_match_round(board);
+  // pool = FULL - (myHand + known myRegion + known myDiscard + known oppRegion + pending offered cards)
+  let pool: u32 = FULL_PACK;
+  pool = subtract_pack(pool, g_myHandPack);
+  pool = subtract_pack(pool, g_myRegionKnown);
+  pool = subtract_pack(pool, g_myDiscardKnown);
+  pool = subtract_pack(pool, g_oppRegionKnown);
 
-  let ok = false;
-  for (let sp = 0; sp < 2; sp++) {
-    for (let mp = 0; mp < 2; mp++) {
-      board_to_p1_view(board, mp, boardP1work);
-      for (let att = 0; att < 4000; att++) {
-        const seed = xorshift32() ^ u32(att * 9973 + sp * 3 + mp * 11);
-        if (simulate_history_attempt(segs, mp, target, sp, seed, boardP1work, mr)) {
-          ok = true;
-          break;
+  if (g_pendingKind == 3) {
+    pool = subtract_pack(pool, g_pendingGiftPack);
+  } else if (g_pendingKind == 4) {
+    pool = subtract_pack(pool, add_multiset_inc(g_pendingLeftPack, g_pendingRightPack));
+  }
+
+  const knownTotal = total_cards(pool);
+  const needTotal = g_K_oppType1Unknown + g_D_oppType2DiscardUnknown + g_oppHandSize + g_deckLeftSize;
+  if (knownTotal != needTotal) {
+    // counts mismatch: 填充一个退化 determinization（仍可保证动作合法，但 rollout 可能异常）
+    out_myHand = g_myHandPack;
+    out_myRegion = g_myRegionKnown;
+    out_oppHand = 0;
+    out_deck = 0;
+    out_oppRegion = g_oppRegionKnown;
+    return;
+  }
+
+  let oppRegionExtra: u32 = 0;
+  // 对手过去 type1 的未知 X：进入对手区域
+  for (let i = 0; i < g_K_oppType1Unknown; i++) {
+    const t = total_cards(pool);
+    const pick = rand_below(t);
+    const letter = draw_nth_letter(pool, pick);
+    pool = addc(pool, letter, -1);
+    oppRegionExtra = addc(oppRegionExtra, letter, 1);
+  }
+
+  // 对手过去 type2 的未知 X：已经弃掉（不进入区域）
+  for (let i = 0; i < g_D_oppType2DiscardUnknown; i++) {
+    const t2 = total_cards(pool);
+    const pick2 = rand_below(t2);
+    const letter2 = draw_nth_letter(pool, pick2);
+    pool = addc(pool, letter2, -1);
+  }
+
+  // 对手当前手牌
+  let oppHand: u32 = 0;
+  for (let i = 0; i < g_oppHandSize; i++) {
+    const t3 = total_cards(pool);
+    const pick3 = rand_below(t3);
+    const letter3 = draw_nth_letter(pool, pick3);
+    pool = addc(pool, letter3, -1);
+    oppHand = addc(oppHand, letter3, 1);
+  }
+
+  // deck
+  let deck: u32 = 0;
+  for (let i = 0; i < g_deckLeftSize; i++) {
+    const t4 = total_cards(pool);
+    const pick4 = rand_below(t4);
+    const letter4 = draw_nth_letter(pool, pick4);
+    pool = addc(pool, letter4, -1);
+    deck = addc(deck, letter4, 1);
+  }
+
+  out_myHand = g_myHandPack;
+  out_myRegion = g_myRegionKnown;
+  out_oppRegion = add_multiset_inc(g_oppRegionKnown, oppRegionExtra);
+  out_oppHand = oppHand;
+  out_deck = deck;
+}
+
+// 由于 AssemblyScript “按值传参”无法直接 out 形参，我们改用全局 scratch 变量来承载 determinize 输出。
+let sc_myHand: u32 = 0;
+let sc_oppHand: u32 = 0;
+let sc_deck: u32 = 0;
+let sc_myRegion: u32 = 0;
+let sc_oppRegion: u32 = 0;
+
+function determinize_once(seed: u32): bool {
+  rng_state = seed;
+  let pool: u32 = FULL_PACK;
+  pool = subtract_pack(pool, g_myHandPack);
+  pool = subtract_pack(pool, g_myRegionKnown);
+  pool = subtract_pack(pool, g_myDiscardKnown);
+  pool = subtract_pack(pool, g_oppRegionKnown);
+
+  if (g_pendingKind == 3) {
+    pool = subtract_pack(pool, g_pendingGiftPack);
+  } else if (g_pendingKind == 4) {
+    pool = subtract_pack(pool, add_multiset_inc(g_pendingLeftPack, g_pendingRightPack));
+  }
+
+  const needTotal = g_K_oppType1Unknown + g_D_oppType2DiscardUnknown + g_oppHandSize + g_deckLeftSize;
+  if (total_cards(pool) != needTotal) return false;
+
+  let oppRegionExtra: u32 = 0;
+  for (let i = 0; i < g_K_oppType1Unknown; i++) {
+    const t = total_cards(pool);
+    const pick = rand_below(t);
+    const letter = draw_nth_letter(pool, pick);
+    pool = addc(pool, letter, -1);
+    oppRegionExtra = addc(oppRegionExtra, letter, 1);
+  }
+  for (let i = 0; i < g_D_oppType2DiscardUnknown; i++) {
+    const t2 = total_cards(pool);
+    const pick2 = rand_below(t2);
+    const letter2 = draw_nth_letter(pool, pick2);
+    pool = addc(pool, letter2, -1);
+  }
+  let oppHand: u32 = 0;
+  for (let i = 0; i < g_oppHandSize; i++) {
+    const t3 = total_cards(pool);
+    const pick3 = rand_below(t3);
+    const letter3 = draw_nth_letter(pool, pick3);
+    pool = addc(pool, letter3, -1);
+    oppHand = addc(oppHand, letter3, 1);
+  }
+  let deck: u32 = 0;
+  for (let i = 0; i < g_deckLeftSize; i++) {
+    const t4 = total_cards(pool);
+    const pick4 = rand_below(t4);
+    const letter4 = draw_nth_letter(pool, pick4);
+    pool = addc(pool, letter4, -1);
+    deck = addc(deck, letter4, 1);
+  }
+
+  sc_myHand = g_myHandPack;
+  sc_myRegion = g_myRegionKnown;
+  sc_oppRegion = add_multiset_inc(g_oppRegionKnown, oppRegionExtra);
+  sc_oppHand = oppHand;
+  sc_deck = deck;
+  return true;
+}
+
+// --------- rollout：从根动作开始模拟到当前轮结束 ----------------------------
+function rollout_with_root_action(rootCode: i32, seed: u32): f32 {
+  if (!determinize_once(seed)) return 0.5;
+
+  let myHand: u32 = sc_myHand;
+  let oppHand: u32 = sc_oppHand;
+  let deck: u32 = sc_deck;
+  let myRegion: u32 = sc_myRegion;
+  let oppRegion: u32 = sc_oppRegion;
+
+  let myUsed: i32 = g_myUsedInit;
+  let oppUsed: i32 = g_oppUsedInit;
+
+  let pendingKind: i32 = g_pendingKind;
+  let pendingProv: i32 = g_pendingProvPid;
+  let pendingGift: u32 = g_pendingGiftPack;
+  let pendingLeft: u32 = g_pendingLeftPack;
+  let pendingRight: u32 = g_pendingRightPack;
+
+  // 将根动作应用到状态中
+  if (g_pendingKind != 0) {
+    // rootCode 必是响应（-X 或 -AB），chooser 永远是 me
+    const k = act_kind(rootCode);
+    const chooserPid = 0;
+    if (pendingKind == 3 && k == 5) {
+      const pickLetter = (rootCode >> 8) & 255;
+      // remaining = pendingGift - one(pickLetter)
+      const remaining = addc(pendingGift, pickLetter, -1);
+      myRegion = addc(myRegion, pickLetter, 1);
+      oppRegion = add_multiset_inc(oppRegion, remaining);
+      pendingKind = 0;
+      pendingProv = 0;
+    } else if (pendingKind == 4 && k == 6) {
+      const side = (rootCode >> 8) & 255;
+      const chosen = side == 0 ? pendingLeft : pendingRight;
+      const other = side == 0 ? pendingRight : pendingLeft;
+      myRegion = add_multiset_inc(myRegion, chosen);
+      oppRegion = add_multiset_inc(oppRegion, other);
+      pendingKind = 0;
+      pendingProv = 0;
+    } else {
+      // fallback
+      pendingKind = 0;
+    }
+  } else {
+    // root normal action
+    // active pid = me
+    const k = act_kind(rootCode);
+    if (k == 1) {
+      const c = (rootCode >> 8) & 255;
+      myHand = addc(myHand, c, -1);
+      myRegion = addc(myRegion, c, 1);
+      myUsed |= 1;
+    } else if (k == 2) {
+      const a = (rootCode >> 8) & 15;
+      const b = (rootCode >> 12) & 15;
+      myHand = addc(myHand, a, -1);
+      myHand = addc(myHand, b, -1);
+      myUsed |= 2;
+    } else if (k == 3) {
+      const a = (rootCode >> 8) & 15;
+      const b = (rootCode >> 12) & 15;
+      const c = (rootCode >> 16) & 15;
+      myHand = addc(myHand, a, -1);
+      myHand = addc(myHand, b, -1);
+      myHand = addc(myHand, c, -1);
+      myUsed |= 4;
+      pendingKind = 3;
+      pendingProv = 0;
+      pendingGift = pack3(a, b, c);
+    } else if (k == 4) {
+      const n0 = (rootCode >> 8) & 15;
+      const n1 = (rootCode >> 12) & 15;
+      const n2 = (rootCode >> 16) & 15;
+      const n3 = (rootCode >> 20) & 15;
+      myHand = addc(myHand, n0, -1);
+      myHand = addc(myHand, n1, -1);
+      myHand = addc(myHand, n2, -1);
+      myHand = addc(myHand, n3, -1);
+      myUsed |= 8;
+      pendingKind = 4;
+      pendingProv = 0;
+      pendingLeft = pack2(n0, n1);
+      pendingRight = pack2(n2, n3);
+    } else {
+      // invalid code -> return neutral
+      return 0.5;
+    }
+  }
+
+  // active pid：当 pendingKind==0 时，为下一次 normal action 的行动者
+  // 如果刚刚打出 3/4，则 pendingKind!=0，active 会在 response 后设为 chooser
+  let active: i32 = g_pendingKind != 0 ? 0 : 1; // pending=0 时根动作已经由我方执行完，下一次行动轮到对手
+  if (g_pendingKind != 0) active = 0; // 响应后下一次行动由我方
+
+  // rollout loop：只推演当前轮到 usedAll=15 且 pendingKind=0
+  let steps = 0;
+  while (steps++ < 64) {
+    if (pendingKind == 0 && myUsed == 15 && oppUsed == 15) {
+      // 轮结束：计算 region->board->judge
+      const tmpBoard = g_baseBoard; // copy later (board in place allowed only if we revert; we won't)
+      // 我们直接计算 boardAfter 比较，而不真的分配数组：
+      // 对每个 i 比较 myRegion/oppRegion 并判定 winner；
+      // 但 judge 需要 board array；我们用一个小 scratch 写回 g_baseBoardCopy。
+      // 由于不能 new，这里用局部数组不行；我们复用 Int8Array scratch：
+      // 为简单起见，这里使用一个固定全局 scratch：
+      return judge_after_regions_myPerspective(myRegion, oppRegion, g_baseBoard, g_roundForJudge);
+    }
+
+    if (pendingKind != 0) {
+      // 响应阶段
+      const chooser = 1 - pendingProv;
+      if (pendingKind == 3) {
+        const t = total_cards(pendingGift);
+        if (t <= 0) return 0.5;
+        const pick = rand_below(t);
+        const letter = draw_nth_letter(pendingGift, pick);
+        const remaining = addc(pendingGift, letter, -1);
+        if (chooser == 0) {
+          myRegion = addc(myRegion, letter, 1);
+          oppRegion = add_multiset_inc(oppRegion, remaining);
+        } else {
+          oppRegion = addc(oppRegion, letter, 1);
+          myRegion = add_multiset_inc(myRegion, remaining);
+        }
+      } else {
+        // pendingKind==4
+        const side = rand_below(2);
+        const chosen = side == 0 ? pendingLeft : pendingRight;
+        const other = side == 0 ? pendingRight : pendingLeft;
+        // chooser 拿走 chosen，其余 other 给 provider
+        if (chooser == 0) {
+          myRegion = add_multiset_inc(myRegion, chosen);
+          oppRegion = add_multiset_inc(oppRegion, other);
+        } else {
+          oppRegion = add_multiset_inc(oppRegion, chosen);
+          myRegion = add_multiset_inc(myRegion, other);
         }
       }
-      if (ok) break;
+      pendingKind = 0;
+      pendingProv = 0;
+      active = chooser;
+      continue;
     }
-    if (ok) break;
-  }
 
-  if (!ok) {
-    return "1A";
-  }
+    // normal action：active 摸 1 张、再出 1/2/3/4（未用过）
+    if (total_cards(deck) <= 0) return 0.5;
+    const td = total_cards(deck);
+    const pickd = rand_below(td);
+    const letterd = draw_nth_letter(deck, pickd);
+    deck = addc(deck, letterd, -1);
+    if (active == 0) myHand = addc(myHand, letterd, 1);
+    else oppHand = addc(oppHand, letterd, 1);
 
-  snapshot_write();
-  reset_memory_pool();
-  const root = allocate_node(-1, -1, 0);
-  if (root < 0) return "1A";
+    // 选择一个合法行动类型（随机采样）
+    let hand = active == 0 ? myHand : oppHand;
+    let used = active == 0 ? myUsed : oppUsed;
+    let availCnt = 0;
+    let avail1: i32 = 0, avail2: i32 = 0, avail3: i32 = 0, avail4: i32 = 0;
+    // 1
+    if ((used & 1) == 0 && total_cards(hand) >= 1) avail1 = 1, availCnt++;
+    // 2
+    if ((used & 2) == 0 && total_cards(hand) >= 2) avail2 = 2, availCnt++;
+    // 3
+    if ((used & 4) == 0 && total_cards(hand) >= 3) avail3 = 3, availCnt++;
+    // 4
+    if ((used & 8) == 0 && total_cards(hand) >= 4) avail4 = 4, availCnt++;
+    if (availCnt == 0) return 0.5;
 
-  let it = 0;
-  while (true) {
-    it++;
-    if ((it % 100) == 0 && Date.now() - t0 > 1850) break;
-    snapshot_read();
-    rng_state ^= xorshift32();
-    run_iteration(root);
-  }
-
-  let best = -1;
-  let bv = -1;
-  let x = na_first_child[root];
-  while (x >= 0) {
-    if (na_visits[x] > bv) {
-      bv = na_visits[x];
-      best = x;
+    let pickTyp = 1;
+    const rtyp = rand_below(availCnt);
+    if (rtyp == 0) {
+      pickTyp = (avail1 != 0 ? 1 : 2);
     }
-    x = na_next_sibling[x];
+
+    // 更安全：把 avail 类型写入数组（常量开销，非 new）
+    let tcnt = 0;
+    if ((used & 1) == 0 && total_cards(hand) >= 1) cand_buf[tcnt++] = 1;
+    if ((used & 2) == 0 && total_cards(hand) >= 2) cand_buf[tcnt++] = 2;
+    if ((used & 4) == 0 && total_cards(hand) >= 3) cand_buf[tcnt++] = 3;
+    if ((used & 8) == 0 && total_cards(hand) >= 4) cand_buf[tcnt++] = 4;
+    pickTyp = cand_buf[rand_below(tcnt)];
+
+    // 执行动作：根据 pickTyp 采样具体牌集合
+    if (active == 0) {
+      // my
+      if (pickTyp == 1) {
+        const t1 = total_cards(myHand);
+        const p1 = rand_below(t1);
+        const c1 = draw_nth_letter(myHand, p1);
+        myHand = addc(myHand, c1, -1);
+        myRegion = addc(myRegion, c1, 1);
+        myUsed |= 1;
+        active = 1;
+      } else if (pickTyp == 2) {
+        let h2 = myHand;
+        const t2 = total_cards(h2);
+        const p2a = rand_below(t2);
+        const c2a = draw_nth_letter(h2, p2a);
+        h2 = addc(h2, c2a, -1);
+        const t2b = total_cards(h2);
+        const p2b = rand_below(t2b);
+        const c2b = draw_nth_letter(h2, p2b);
+        h2 = addc(h2, c2b, -1);
+        myHand = h2;
+        myUsed |= 2;
+        active = 1;
+      } else if (pickTyp == 3) {
+        let h3 = myHand;
+        // sample 3 cards sequentially
+        const t3a = total_cards(h3);
+        const p3a = rand_below(t3a);
+        const a = draw_nth_letter(h3, p3a);
+        h3 = addc(h3, a, -1);
+        const t3b = total_cards(h3);
+        const p3b = rand_below(t3b);
+        const b = draw_nth_letter(h3, p3b);
+        h3 = addc(h3, b, -1);
+        const t3c = total_cards(h3);
+        const p3c = rand_below(t3c);
+        const c = draw_nth_letter(h3, p3c);
+        h3 = addc(h3, c, -1);
+        myHand = h3;
+        myUsed |= 4;
+        pendingKind = 3;
+        pendingProv = 0;
+        pendingGift = pack3(a, b, c);
+        // active will be set after response
+      } else {
+        let h4 = myHand;
+        // sample 4 cards sequentially, first two -> left group
+        const t4a = total_cards(h4);
+        const p4a = rand_below(t4a);
+        const n0 = draw_nth_letter(h4, p4a);
+        h4 = addc(h4, n0, -1);
+        const t4b = total_cards(h4);
+        const p4b = rand_below(t4b);
+        const n1 = draw_nth_letter(h4, p4b);
+        h4 = addc(h4, n1, -1);
+        const t4c = total_cards(h4);
+        const p4c = rand_below(t4c);
+        const n2 = draw_nth_letter(h4, p4c);
+        h4 = addc(h4, n2, -1);
+        const t4d = total_cards(h4);
+        const p4d = rand_below(t4d);
+        const n3 = draw_nth_letter(h4, p4d);
+        h4 = addc(h4, n3, -1);
+        myHand = h4;
+        myUsed |= 8;
+        pendingKind = 4;
+        pendingProv = 0;
+        pendingLeft = pack2(n0, n1);
+        pendingRight = pack2(n2, n3);
+      }
+    } else {
+      // opp
+      if (pickTyp == 1) {
+        const t1o = total_cards(oppHand);
+        const p1o = rand_below(t1o);
+        const c1o = draw_nth_letter(oppHand, p1o);
+        oppHand = addc(oppHand, c1o, -1);
+        oppRegion = addc(oppRegion, c1o, 1);
+        oppUsed |= 1;
+        active = 0;
+      } else if (pickTyp == 2) {
+        let h2o = oppHand;
+        const t2o = total_cards(h2o);
+        const p2oa = rand_below(t2o);
+        const c2oa = draw_nth_letter(h2o, p2oa);
+        h2o = addc(h2o, c2oa, -1);
+        const t2ob = total_cards(h2o);
+        const p2ob = rand_below(t2ob);
+        const c2ob = draw_nth_letter(h2o, p2ob);
+        h2o = addc(h2o, c2ob, -1);
+        oppHand = h2o;
+        oppUsed |= 2;
+        active = 0;
+      } else if (pickTyp == 3) {
+        let h3o = oppHand;
+        const t3oa = total_cards(h3o);
+        const p3oa = rand_below(t3oa);
+        const a3 = draw_nth_letter(h3o, p3oa);
+        h3o = addc(h3o, a3, -1);
+        const t3ob = total_cards(h3o);
+        const p3ob = rand_below(t3ob);
+        const b3 = draw_nth_letter(h3o, p3ob);
+        h3o = addc(h3o, b3, -1);
+        const t3oc = total_cards(h3o);
+        const p3oc = rand_below(t3oc);
+        const c3 = draw_nth_letter(h3o, p3oc);
+        h3o = addc(h3o, c3, -1);
+        oppHand = h3o;
+        oppUsed |= 4;
+        pendingKind = 3;
+        pendingProv = 1;
+        pendingGift = pack3(a3, b3, c3);
+      } else {
+        let h4o = oppHand;
+        const t4oa = total_cards(h4o);
+        const p4oa = rand_below(t4oa);
+        const n0o = draw_nth_letter(h4o, p4oa);
+        h4o = addc(h4o, n0o, -1);
+        const t4ob = total_cards(h4o);
+        const p4ob = rand_below(t4ob);
+        const n1o = draw_nth_letter(h4o, p4ob);
+        h4o = addc(h4o, n1o, -1);
+        const t4oc = total_cards(h4o);
+        const p4oc = rand_below(t4oc);
+        const n2o = draw_nth_letter(h4o, p4oc);
+        h4o = addc(h4o, n2o, -1);
+        const t4od = total_cards(h4o);
+        const p4od = rand_below(t4od);
+        const n3o = draw_nth_letter(h4o, p4od);
+        h4o = addc(h4o, n3o, -1);
+        oppHand = h4o;
+        oppUsed |= 8;
+        pendingKind = 4;
+        pendingProv = 1;
+        pendingLeft = pack2(n0o, n1o);
+        pendingRight = pack2(n2o, n3o);
+      }
+    }
   }
-  if (best < 0) {
-    snapshot_read();
-    enumerate_moves(true);
-    if (legal_cnt > 0) return format_action(legal_buf[0]);
-    return "1A";
-  }
-  snapshot_read();
-  return format_action(na_action[best]);
+
+  // 若步数超出，返回中性值
+  return 0.5;
 }
 
+function judge_after_regions_myPerspective(myRegion: u32, oppRegion: u32, baseBoard: Int8Array, round: i32): f32 {
+  // 根据规则：倾心标记逐项更新到 1/-1/保留 base
+  // 并在更新后计算胜负。
+  // 我们这里直接构造一个临时 board array 到 scratch（全局复用）避免 new。
+  for (let i = 0; i < 7; i++) {
+    const myCnt = getc(myRegion, i);
+    const oppCnt = getc(oppRegion, i);
+    if (myCnt > oppCnt) g_tmpBoard[i] = 1;
+    else if (myCnt < oppCnt) g_tmpBoard[i] = -1;
+    else g_tmpBoard[i] = baseBoard[i];
+  }
+
+  const j = judge_by_board_myPerspective(g_tmpBoard, round);
+  if (j == 1) return 1.0 as f32;
+  if (j == -1) return 0.0 as f32;
+  if (j == 2) return 0.5 as f32;
+  return 0.5 as f32;
+}
+
+// 全局 scratch board，避免每次 judge 分配
+let g_tmpBoard: Int8Array = new Int8Array(7);
+
+// --------- 主入口 ------------------------------------------------------------
+export function hanamikoji_action(history_str: string, cards_str: string, board: Int8Array): string {
+  const start = Date.now();
+  rng_state ^= u32(start) ^ u32(cards_str.length * 131);
+
+  // 解析根状态
+  const ok = parse_root_state(history_str, cards_str, board);
+  if (!ok) return "1A";
+
+  // 构造 root actions
+  const rootCnt = build_root_actions();
+  if (rootCnt <= 0) return "1A";
+
+  // 初始化统计
+  for (let i = 0; i < rootCnt; i++) {
+    root_visits[i] = 0;
+    root_wins[i] = 0.0 as f32;
+  }
+
+  let totalVisits = 0;
+  let iter = 0;
+
+  while (true) {
+    iter++;
+    if ((iter & 31) == 0) {
+      if (Date.now() - start > 1850) break;
+    }
+
+    // 选择一个 root action：UCB
+    let bestI = 0;
+    let bestU = -1e9 as f32;
+    const logTerm = Math.log((totalVisits + 1) as f32) as f32;
+    const c = 1.41 as f32;
+    for (let i = 0; i < rootCnt; i++) {
+      const v = root_visits[i];
+      const w = root_wins[i];
+      let q: f32 = 0.5 as f32;
+      if (v > 0) q = w / f32(v);
+      let u: f32;
+      if (v == 0) {
+        u = 1e9 as f32;
+      } else {
+        // 保持 f32 运算，避免 Math.sqrt 走 f64 导致隐式 f64->f32
+        u = q + c * Mathf.sqrt(logTerm / f32(v));
+      }
+      if (u > bestU) {
+        bestU = u;
+        bestI = i;
+      }
+    }
+
+    // rollout
+    const chosenCode = root_actions[bestI];
+    const seed = xorshift32() ^ u32(iter * 9973);
+    const r = rollout_with_root_action(chosenCode, seed);
+    root_visits[bestI] += 1;
+    root_wins[bestI] += r;
+    totalVisits++;
+  }
+
+  // 最终选择：访问次数最多
+  let best = 0;
+  let bv = root_visits[0];
+  for (let i = 1; i < rootCnt; i++) {
+    if (root_visits[i] > bv) {
+      bv = root_visits[i];
+      best = i;
+    }
+  }
+
+  return format_action(root_actions[best]);
+}
