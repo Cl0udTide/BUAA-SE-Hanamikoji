@@ -64,7 +64,7 @@ async function loadPlayers() {
       try {
         let actualPath = modulePath;
         if (actualPath.startsWith("./")) {
-            actualPath = "../" + actualPath.substring(2);
+          actualPath = "../" + actualPath.substring(2);
         }
         const moduleObject = await import(actualPath);
         const picked = pickExport(moduleObject, exportNames);
@@ -107,8 +107,8 @@ const winner = result.winnerCode;
 
 console.log("\n=== FINAL RESULTS ===");
 console.log(`赢家: ${formatWinnerLabel(players, winner)} (${winnerReasonText(result.reason)})`);
-console.log(`${players[0].name} 耗时: ${result.timeSpent[0].toFixed(3)} ms`); 
-console.log(`${players[1].name} 耗时: ${result.timeSpent[1].toFixed(3)} ms`); 
+console.log(`${players[0].name} 耗时: ${result.timeSpent[0].toFixed(3)} ms`);
+console.log(`${players[1].name} 耗时: ${result.timeSpent[1].toFixed(3)} ms`);
 
 assert.ok(typeof winner !== "undefined", "未产生有效对局");
 
