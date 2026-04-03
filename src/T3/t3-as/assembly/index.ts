@@ -43,11 +43,66 @@ export function load_strategy_table(buffer: Uint8Array): void {
  * 如果在哈希表中查不到（由于深度截断或动作极其罕见），交给贪心处理
  */
 function fallback_greedy_action(history: string, cards: string, board: Int8Array): string {
-  // 简单的兜底逻辑：选择第一个动作并打出自身第一张手牌
-  if (cards.length > 0) {
-    return "1" + cards.charAt(0);
+  let p1_actions: u8 = 0;
+  let p2_actions: u8 = 0;
+  let phase: u8 = 1;
+  let p_turn: u8 = 0;
+  let offered_str: string = "";
+
+  let tokens = history.split(" ");
+  for (let i = 0; i < tokens.length; i++) {
+    let token = tokens[i];
+    if (token.length == 0) continue;
+
+    let act_type: u8 = 0;
+    let type_char = token.charCodeAt(0);
+    if (type_char == 49) act_type = 1;
+    else if (type_char == 50) act_type = 2;
+    else if (type_char == 51) act_type = 3;
+    else if (type_char == 52) act_type = 4;
+
+    if (act_type >= 1 && act_type <= 4) {
+      if (p_turn == 0) p1_actions |= <u8>(1 << (act_type - 1));
+      else p2_actions |= <u8>(1 << (act_type - 1));
+
+      let dash_idx = token.indexOf("-");
+      if (dash_idx != -1) {
+        phase = 1;
+      } else if (act_type == 3 || act_type == 4) {
+        phase = (act_type == 3) ? 2 : 3;
+        offered_str = token.substring(1);
+      }
+    }
+    p_turn = 1 - p_turn;
   }
-  return "1A";
+
+  let my_actions = (p_turn == 0) ? p1_actions : p2_actions;
+
+  // 响应阶段
+  if (phase == 2) {
+    return "-" + offered_str.charAt(0); // 响应赠予：随便选1张
+  }
+  if (phase == 3) {
+    let len = offered_str.length / 2;
+    return "-" + offered_str.substring(0, len); // 响应竞争：随便选1组
+  }
+
+  // 正常主动回合阶段：找到一个没有用过的动作
+  if (!(my_actions & 1) && cards.length >= 1) {
+    return "1" + cards.substr(0, 1);
+  }
+  if (!(my_actions & 2) && cards.length >= 2) {
+    return "2" + cards.substr(0, 2);
+  }
+  if (!(my_actions & 4) && cards.length >= 3) {
+    return "3" + cards.substr(0, 3);
+  }
+  if (!(my_actions & 8) && cards.length >= 4) {
+    return "4" + cards.substr(0, 4);
+  }
+
+  // 没有可用动作了或者牌不够了的保底兜底（一般规则下不会出现）
+  return "";
 }
 
 /**
@@ -86,24 +141,24 @@ function get_info_set_key(history: string, cards: string): u64 {
   let phase: u64 = 1; // 1=PHASE_ACTION
   let offered_cards: u16 = 0;
   let p_turn: u8 = 0;
-  
+
   let tokens = history.split(" ");
   for (let i = 0; i < tokens.length; i++) {
     let token = tokens[i];
     if (token.length == 0) continue;
-    
+
     let act_type: u8 = 0;
     let type_char = token.charCodeAt(0);
     if (type_char == 49) act_type = 1; // '1'
     else if (type_char == 50) act_type = 2; // '2'
     else if (type_char == 51) act_type = 3; // '3'
     else if (type_char == 52) act_type = 4; // '4'
-    
+
     if (p_turn == 0) p1_actions |= <u8>(1 << (act_type - 1));
     else p2_actions |= <u8>(1 << (act_type - 1));
-    
+
     depth++;
-    
+
     if (act_type == 3 || act_type == 4) {
       let dash_idx = token.indexOf("-");
       if (dash_idx != -1) {
@@ -118,14 +173,14 @@ function get_info_set_key(history: string, cards: string): u64 {
     }
     p_turn = 1 - p_turn; // 交替行动权
   }
-  
+
   // 确定查询者的视角
   let my_player = p_turn;
   let my_actions = (my_player == 0) ? p1_actions : p2_actions;
   let opp_actions = (my_player == 0) ? p2_actions : p1_actions;
-  
+
   let my_hand = parse_cards_to_mask(cards);
-  
+
   // 根据 cfr_solver.cpp 中的位图逻辑合并 Key
   let key: u64 = depth;
   key |= (u64(my_actions) << 8);
@@ -133,7 +188,7 @@ function get_info_set_key(history: string, cards: string): u64 {
   key |= (u64(phase) << 16);
   key |= (u64(offered_cards) << 20);
   key |= (u64(my_hand) << 36);
-  
+
   return key;
 }
 
